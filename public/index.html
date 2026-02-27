@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>官方储备资产走势 - 2026</title>
+  <script src="https://cdn.jsdelivr.net/npm/echarts/dist/echarts.min.js"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: "Microsoft Yahei", Arial;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+
+    .title {
+      font-size: 20px;
+      font-weight: bold;
+      margin-bottom: 20px;
+      text-align: center;
+    }
+
+    .control-bar {
+      margin: 20px 0;
+      display: flex;
+      gap: 15px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .control-bar .select-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .control-bar select,
+    .control-bar button {
+      padding: 8px 16px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    .control-bar button.active {
+      background: #1677ff;
+      color: white;
+      border-color: #1677ff;
+    }
+
+    #chart-container {
+      width: 100%;
+      height: 600px;
+      border: 1px solid #eee;
+      border-radius: 8px;
+    }
+
+    .note {
+      margin-top: 20px;
+      font-size: 14px;
+      color: #666;
+      line-height: 1.5;
+    }
+
+    #update-status {
+      margin-left: 10px;
+      color: #666;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <div class="title">国家外汇管理局 - 官方储备资产走势</div>
+
+    <div class="control-bar">
+      <!-- 1. 新增：数值显示开关 -->
+      <div class="select-box">
+        <span>显示数值：</span>
+        <input type="checkbox" id="show-value" checked>
+        <label for="show-value">开启</label>
+      </div>
+
+      <!-- 原有：选择资产 -->
+      <div class="select-box">
+        <span>选择资产：</span>
+        <select id="item-select">
+          <option value="外汇储备">外汇储备</option>
+          <option value="基金组织储备头寸">基金组织储备头寸</option>
+          <option value="特别提款权">特别提款权</option>
+          <option value="黄金" selected>黄金</option>
+          <option value="其他储备资产">其他储备资产</option>
+          <option value="合计">合计</option>
+        </select>
+      </div>
+
+      <!-- 原有：年份选择 -->
+      <div class="select-box">
+        <span>选择年份：</span>
+        <select id="year-select">
+          <!-- 动态渲染 -->
+        </select>
+      </div>
+
+      <!-- 2. 改造：计价单位（新增黄金的万盎司） -->
+      <div class="select-box">
+        <span>计价单位：</span>
+        <button id="btn-usd" class="active">亿美元</button>
+        <button id="btn-sdr">亿SDR</button>
+        <button id="btn-ounce" style="display: none;">万盎司</button> <!-- 黄金专属 -->
+      </div>
+
+      <!-- 原有：更新按钮 -->
+      <button id="btn-update" style="background: #52c41a; color: white; border-color: #52c41a;">
+        更新最新数据
+      </button>
+      <span id="update-status"></span>
+    </div>
+
+    <div id="chart-container"></div>
+
+    <div class="note">
+      注：自2016年4月1日起，除按美元公布官方储备资产外，增加以国际货币基金组织特别提款权（SDR）公布相关数据，折算汇率来源于国际货币基金组织网站，其中2026年1月USD/SDR=0.723657。
+    </div>
+  </div>
+
+  <script>
+    // ========== 核心：全局统一配置变量 ==========
+    const backend_addr = "localhost:6001"; // 可一键修改的后端地址
+    const baseUrl = `http://${backend_addr}`; // 拼接基础URL
+
+    // 全局变量
+    const chartDom = document.getElementById('chart-container');
+    const myChart = echarts.init(chartDom);
+    let currentUnit = 'usd'; // 默认美元
+    let currentItem = '黄金'; // 默认黄金
+    let chartData = {};
+    let showValue = true; // 新增：是否显示数值标签
+    let isGoldOunce = false; // 新增：是否为黄金万盎司模式
+
+    // ========== 辅助函数：检查服务器是否可达 ==========
+    async function checkServerStatus() {
+      try {
+        const response = await fetch(`${baseUrl}/api/reserve-data`, { method: 'HEAD' });
+        return response.ok;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    // ========== 1. 加载数据（适配多年份结构） ==========
+    async function loadData() {
+      // 先检查服务器状态
+      const isServerUp = await checkServerStatus();
+      if (!isServerUp) {
+        alert(`数据加载失败！服务器未启动在 ${backend_addr} 端口，请检查：
+1. 后端服务是否启动（npm start）
+2. 端口是否为 ${backend_addr.split(':')[1]}
+3. 防火墙是否放行该端口`);
+        return;
+      }
+
+      try {
+        const response = await fetch(`${baseUrl}/api/reserve-data`);
+        const result = await response.json();
+        if (result.code === 200) {
+          // ========== 关键修改：平铺所有年份数据 ==========
+          const allData = result.data;
+          // 1. 平铺所有年份的月度数据
+          const flatData = [];
+          // 2. 遍历每一年的数据
+          allData.allYears.forEach(yearItem => {
+            if (yearItem.data && yearItem.data.length > 0) {
+              yearItem.data.forEach(monthItem => {
+                // 新增：只保留月份是1-12的有效数据
+                if (monthItem.month >= 1 && monthItem.month <= 12) {
+                  flatData.push({
+                    ...monthItem,
+                    exchangeRate: yearItem.exchangeRate || {}
+                  });
+                }
+              });
+            }
+          });
+          // 3. 构造兼容原有逻辑的chartData结构
+          chartData = {
+            updateTime: allData.lastUpdateTime,
+            exchangeRate: {},
+            data: flatData
+          };
+          // 合并所有年份的汇率
+          allData.allYears.forEach(yearItem => {
+            Object.assign(chartData.exchangeRate, yearItem.exchangeRate);
+          });
+          renderChart(); // 加载数据后立即渲染
+        } else {
+          alert(`数据加载失败：${result.message}`);
+        }
+      } catch (err) {
+        console.error('加载数据失败：', err);
+        alert(`数据加载异常：${err.message}`);
+      }
+    }
+
+    // ========== 2. 渲染走势折线图（核心升级） ==========
+    function renderChart() {
+      // 步骤1：数据校验与处理（不变）
+      if (!chartData || !chartData.data || chartData.data.length === 0) {
+        myChart.setOption({
+          title: { text: '暂无数据，请点击「更新最新数据」获取' },
+          xAxis: { type: 'category', data: [] },
+          yAxis: { type: 'value' },
+          series: []
+        });
+        return;
+      }
+
+      // 步骤2：按年月排序+过滤无效数据（不变）
+      const sortedData = [...chartData.data].map(item => {
+        return {
+          ...item,
+          year: item.year || 2026,
+          month: item.month || 1
+        };
+      }).sort((a, b) => {
+        if (a.year !== b.year) return a.year - b.year;
+        return a.month - b.month;
+      }).filter(item => {
+        // 过滤逻辑兼容万盎司
+        const targetItem = item.items.find(i => i.name === currentItem);
+        if (isGoldOunce && currentItem === '黄金') {
+          return targetItem && targetItem.goldOunce && targetItem.goldOunce !== '';
+        }
+        return targetItem && targetItem[currentUnit] > 0;
+      });
+
+      // 步骤3：提取x轴和y轴数据（改造：兼容万盎司）
+      const xAxisData = sortedData.map(item => {
+        const monthStr = item.month.toString().padStart(2, '0');
+        return `${item.year}-${monthStr}`;
+      });
+
+      const seriesData = sortedData.map(item => {
+        const targetItem = item.items.find(i => i.name === currentItem);
+        // 黄金万盎司模式：返回盎司数
+        if (isGoldOunce && currentItem === '黄金') {
+          return targetItem ? parseFloat(targetItem.goldOunce) || 0 : 0;
+        }
+        // 普通模式：返回USD/SDR
+        return targetItem ? targetItem[currentUnit] : 0;
+      });
+
+      // 步骤4：配置折线图（改造：数值显示开关+万盎司标题）
+      let titleText = '';
+      let yAxisName = '';
+      // 适配不同模式的标题/单位
+      if (isGoldOunce && currentItem === '黄金') {
+        titleText = `${currentItem}月度走势（万盎司）`;
+        yAxisName = '单位：万盎司';
+      } else {
+        titleText = `${currentItem}月度走势（${currentUnit === 'usd' ? '亿美元' : '亿SDR'}）`;
+        yAxisName = currentUnit === 'usd' ? '单位：亿美元' : '单位：亿SDR';
+      }
+
+      const option = {
+        title: {
+          text: titleText,
+          left: 'center',
+          fontSize: 16
+        },
+        tooltip: {
+          trigger: 'axis',
+          formatter: function (params) {
+            const date = params[0].name;
+            const value = params[0].value;
+            let unit = '';
+            // 适配tooltip单位
+            if (isGoldOunce && currentItem === '黄金') {
+              unit = '万盎司';
+            } else {
+              unit = currentUnit === 'usd' ? '亿美元' : '亿SDR';
+            }
+            const month = parseInt(date.split('-')[1]);
+            const rate = chartData.exchangeRate[date] || chartData.exchangeRate[month] || 0;
+            let rateText = rate ? `<div>当月USD/SDR：${rate}</div>` : '';
+            let extra = '';
+            if (currentItem === '黄金' && !isGoldOunce) {
+              const year = parseInt(date.split('-')[0]);
+              const targetData = sortedData.find(item => item.year === year && item.month === month);
+              if (targetData) {
+                const goldItem = targetData.items.find(i => i.name === '黄金');
+                if (goldItem && goldItem.goldOunce) {
+                  extra = `<div>黄金储量：${goldItem.goldOunce} 万盎司</div>`;
+                }
+              }
+            }
+            return `
+          <div>${date}</div>
+          <div>${currentItem}：${value} ${unit}</div>
+          ${rateText}
+          ${extra}
+        `;
+          }
+        },
+        legend: { show: false },
+        grid: {
+          left: '5%',
+          right: '5%',
+          bottom: '8%',
+          containLabel: true
+        },
+        xAxis: {
+          type: 'category',
+          data: xAxisData,
+          axisLabel: {
+            rotate: 0,
+            fontSize: 12
+          },
+          name: '时间（年-月）',
+          nameTextStyle: { fontSize: 12 }
+        },
+        yAxis: {
+          type: 'value',
+          name: yAxisName,
+          nameTextStyle: { fontSize: 12 },
+          axisLabel: {
+            formatter: '{value}'
+          }
+        },
+        series: [
+          {
+            name: currentItem,
+            type: 'line',
+            data: seriesData,
+            symbol: 'circle',
+            symbolSize: 5,
+            lineWidth: 2,
+            smooth: 0.7, // 平滑曲线（可自行调整）
+            itemStyle: {
+              color: '#1677ff'
+            },
+            emphasis: {
+              itemStyle: {
+                color: '#ff4d4f',
+                symbolSize: 12
+              }
+            },
+            label: {
+              show: showValue, // 关键：由开关控制是否显示数值
+              position: 'top',
+              fontSize: 10,
+              formatter: '{c}'
+            }
+          }
+        ]
+      };
+
+      myChart.setOption(option);
+    }
+    // ========== 新增：加载年份列表（动态渲染下拉框） ==========
+    async function loadYearList() {
+      try {
+        const response = await fetch(`${baseUrl}/api/supported-years`);
+        const result = await response.json();
+        if (result.code === 200) {
+          const { supportedYears, storedYears } = result.data;
+          const yearSelect = document.getElementById('year-select');
+
+          // 清空原有选项
+          yearSelect.innerHTML = '';
+
+          // 动态渲染年份选项
+          supportedYears.forEach(year => {
+            const option = document.createElement('option');
+            option.value = year;
+            option.textContent = year;
+            // 标记已存储的年份（可选，提升体验）
+            if (storedYears.includes(year)) {
+              option.textContent = `${year}（已缓存）`;
+            }
+            // 默认选中2025年
+            if (year === 2025) {
+              option.selected = true;
+            }
+            yearSelect.appendChild(option);
+          });
+        }
+      } catch (err) {
+        console.error('加载年份列表失败：', err);
+        // 兜底：如果接口失败，显示基础年份
+        const yearSelect = document.getElementById('year-select');
+        yearSelect.innerHTML = `
+      <option value="2024">2024</option>
+      <option value="2025" selected>2025</option>
+      <option value="2026">2026</option>
+    `;
+      }
+    }
+
+    // ========== 3. 绑定交互事件 ==========
+    // 3.1 计价单位切换
+    document.getElementById('btn-usd').addEventListener('click', function () {
+      currentUnit = 'usd';
+      isGoldOunce = false; // 退出万盎司模式
+      // 重置按钮样式
+      this.classList.add('active');
+      document.getElementById('btn-sdr').classList.remove('active');
+      document.getElementById('btn-ounce').classList.remove('active');
+      renderChart();
+    });
+
+    document.getElementById('btn-sdr').addEventListener('click', function () {
+      currentUnit = 'sdr';
+      isGoldOunce = false; // 退出万盎司模式
+      // 重置按钮样式
+      this.classList.add('active');
+      document.getElementById('btn-usd').classList.remove('active');
+      document.getElementById('btn-ounce').classList.remove('active');
+      renderChart();
+    });
+    // 3.2 资产项目选择
+    document.getElementById('item-select').addEventListener('change', function () {
+      currentItem = this.value;
+      const ounceBtn = document.getElementById('btn-ounce');
+      // 只有选择黄金时，显示万盎司按钮
+      if (currentItem === '黄金') {
+        ounceBtn.style.display = 'inline-block';
+      } else {
+        ounceBtn.style.display = 'none';
+        isGoldOunce = false; // 切换非黄金资产时，退出万盎司模式
+        // 重置美元/SDR按钮样式
+        document.getElementById('btn-usd').classList.add('active');
+        document.getElementById('btn-sdr').classList.remove('active');
+        currentUnit = 'usd';
+      }
+      renderChart();
+    });
+
+    document.getElementById('btn-ounce').addEventListener('click', function () {
+      isGoldOunce = true; // 进入万盎司模式
+      // 重置按钮样式
+      this.classList.add('active');
+      document.getElementById('btn-usd').classList.remove('active');
+      document.getElementById('btn-sdr').classList.remove('active');
+      renderChart();
+    });
+
+    // 3.3 更新数据按钮（去重，保留一个即可）
+    document.getElementById('btn-update').addEventListener('click', async function () {
+      const btn = this;
+      const status = document.getElementById('update-status');
+      // 1. 获取下拉框选中的年份（关键！）
+      const selectedYear = document.getElementById('year-select').value;
+
+      btn.disabled = true;
+      btn.textContent = '更新中...';
+      status.textContent = `正在抓取${selectedYear}年数据，请稍候...`;
+      status.style.color = '#1677ff';
+
+      try {
+        const response = await fetch(`${baseUrl}/api/update-data`, {
+          method: 'POST',
+          mode: 'cors', // 保留跨域配置
+          headers: { 'Content-Type': 'application/json' },
+          // 2. 把选中的年份传给后端（核心修复！）
+          body: JSON.stringify({ year: selectedYear })
+        });
+        const result = await response.json();
+
+        if (result.code === 200) {
+          status.textContent = result.message;
+          status.style.color = '#52c41a';
+          await loadData(); // 重新加载所有年份数据
+        } else {
+          status.textContent = `更新失败：${result.message}`;
+          status.style.color = '#ff4d4f';
+        }
+      } catch (err) {
+        status.textContent = `更新异常：${err.message}`;
+        status.style.color = '#ff4d4f';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '更新最新数据';
+      }
+    });
+    // 3.4 窗口自适应
+    window.addEventListener('resize', () => myChart.resize());
+
+    // 3.5 数值显示开关
+    document.getElementById('show-value').addEventListener('change', function () {
+      showValue = this.checked;
+      renderChart();
+    });
+
+    // ========== 初始化 ==========
+    async function init() {
+      await loadYearList(); // 先加载年份列表
+      await loadData();     // 再加载数据
+      // 初始化黄金按钮显隐
+      if (currentItem === '黄金') {
+        document.getElementById('btn-ounce').style.display = 'inline-block';
+      }
+    }
+    init();
+
+  </script>
+</body>
+
+</html>
